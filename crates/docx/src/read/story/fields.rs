@@ -25,6 +25,13 @@ fn is_range_instr(instr: &str) -> bool {
     crate::read::is_toc(instr) || instr.trim_start().get(..5).is_some_and(|k| k.eq_ignore_ascii_case("ADDIN"))
 }
 
+/// Generated lists (a table of authorities, an index, a bibliography): kept as ranges only when
+/// their result crosses a paragraph, as one from Word does; a result within one paragraph, or
+/// none, stays a field.
+fn is_list_instr(instr: &str) -> bool {
+    instr.split_whitespace().next().is_some_and(|k| ["TOA", "INDEX", "BIBLIOGRAPHY"].iter().any(|l| k.eq_ignore_ascii_case(l)))
+}
+
 impl Reader<'_> {
     // ---- fields ----
 
@@ -159,10 +166,26 @@ impl Reader<'_> {
     }
 
     /// At a paragraph end, open fields can't keep buffering: emit them (empty result) and
-    /// let the rest of their result flow as ordinary text.
+    /// let the rest of their result flow as ordinary text. A generated list in its result
+    /// becomes a range instead.
     pub(super) fn spill_fields(&mut self, sc: &mut StoryCtx, pb: &mut PB) {
-        for f in sc.fields.iter_mut() {
+        for k in 0..sc.fields.len() {
+            let parent_in_instr = k > 0 && sc.fields.get(k - 1).is_some_and(|p| !p.spilled && !p.range && p.phase == Phase::Instr);
+            let Some(f) = sc.fields.get_mut(k) else { break };
             if f.spilled || f.range {
+                continue;
+            }
+            // A generated list's result is its entries, one paragraph each: the field becomes a
+            // range around them, so saving keeps them in its result (storytold/wordcraft#8005).
+            if f.phase == Phase::Result && !parent_in_instr && is_list_instr(&f.instr) {
+                f.range = true;
+                pb.push_obj(InlineObject::FieldStart { instr: f.instr.trim().to_string(), locked: f.locked, dirty: f.dirty }, &f.props);
+                for (it, p) in f.buf.drain(..) {
+                    match it {
+                        Item::Text(t) => pb.push_text(&t, &p),
+                        Item::Obj(o) => pb.push_obj(*o, &p),
+                    }
+                }
                 continue;
             }
             f.spilled = true;
